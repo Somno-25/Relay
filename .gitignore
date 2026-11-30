@@ -1,0 +1,16 @@
+# 依赖与构建产物
+node_modules/
+dist/
+
+# 用户运行数据：流程、配置、历史、日志都在这里，属于本机数据
+data/
+
+# 生成的多尺寸图标（icon.png 是源文件，会入库）
+build/icon-*.png
+
+# 临时文件
+.tmp*
+*.log
+.DS_Store
+Thumbs.db
+docs/tmp-*.png

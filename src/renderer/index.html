@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline';" />
+  <title>Relay</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="dot"></span>
+      <span>Relay</span>
+    </div>
+    <div class="spacer"></div>
+    <div class="topstat" id="topStat"></div>
+    <button type="button" class="icon-btn" id="btnHistory" title="历史记录">
+      <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
+        <circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.3"/>
+        <path d="M8 4.6V8l2.4 1.6" fill="none" stroke="currentColor" stroke-width="1.3"
+              stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </button>
+    <button type="button" class="icon-btn" id="btnSettings" title="设置">
+      <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M8 5.2a2.8 2.8 0 100 5.6 2.8 2.8 0 000-5.6z" fill="none" stroke="currentColor" stroke-width="1.3"/>
+        <path d="M8 1.4v1.3M8 13.3v1.3M1.4 8h1.3M13.3 8h1.3M3.3 3.3l.9.9M11.8 11.8l.9.9M12.7 3.3l-.9.9M4.2 11.8l-.9.9"
+              stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+      </svg>
+    </button>
+  </header>
+
+  <main>
+    <!-- 无限画布：空白处拖动平移，Ctrl+滚轮缩放，节点可以拖到任意位置 -->
+    <div class="viewport" id="viewport">
+      <div class="world" id="world">
+        <svg class="edges" id="edges" aria-hidden="true">
+          <defs>
+            <marker id="arrowhead" viewBox="0 0 8 8" refX="7" refY="4"
+                    markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M0 0 L8 4 L0 8 z" fill="#c3cad3" />
+            </marker>
+            <marker id="arrowhead-sel" viewBox="0 0 8 8" refX="7" refY="4"
+                    markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M0 0 L8 4 L0 8 z" fill="#2f6feb" />
+            </marker>
+            <marker id="arrowhead-active" viewBox="0 0 8 8" refX="7" refY="4"
+                    markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M0 0 L8 4 L0 8 z" fill="#8fa9d8" />
+            </marker>
+          </defs>
+          <g id="edgeG" transform="translate(100000 100000)"></g>
+        </svg>
+        <div class="layer" id="layer"></div>
+      </div>
+
+      <div class="hud" id="hud">
+        <button class="hud-btn" id="zoomOut" title="缩小">−</button>
+        <button class="hud-btn wide" id="zoomPct" title="回到 100%">100%</button>
+        <button class="hud-btn" id="zoomIn" title="放大">＋</button>
+        <span class="hud-sep"></span>
+        <button class="hud-btn" id="zoomFit" title="看全整张图">适应</button>
+        <button class="hud-btn" id="btnTidy" title="按结构重新排列">整理</button>
+        <span class="hud-sep"></span>
+        <button class="hud-btn" id="btnTour" title="再看一遍引导">?</button>
+      </div>
+
+      <div class="empty-state" id="emptyState" hidden>
+        <b>还没有节点</b>
+        <em>双击空白处新建，或者从一张卡开始</em>
+        <button type="button" class="primary" id="btnEmptyAdd">添加第一个节点</button>
+      </div>
+
+      <p class="hintline" id="hintline">
+        从卡片右侧的 <b>＋</b> 拖出来接到别的节点，拖到空白处就新建一个。
+      </p>
+    </div>
+  </main>
+
+  <footer class="dock" id="dock" hidden>
+    <div class="run" id="runBox" hidden>
+      <div class="run-l1">
+        <span class="run-branch" id="runBranch"></span>
+        <span class="run-count" id="runCount"></span>
+        <span class="run-file" id="runFile"></span>
+        <button type="button" class="run-stop" id="runStop" title="当前文件拷完就停，已完成的不会回滚">停止</button>
+        <span class="run-pct" id="statusPct"></span>
+      </div>
+      <div class="run-l2">
+        <span class="run-speed" id="runSpeed"></span>
+        <span class="run-bytes" id="runBytes"></span>
+        <span class="run-eta" id="runEta"></span>
+      </div>
+      <div class="bar" id="barWrap"><div class="fill" id="barFill"></div></div>
+    </div>
+    <div class="statusline" id="statusLine"><span id="statusText"></span></div>
+  </footer>
+
+  <!-- 末端节点的执行菜单：一次、定时、跟随 -->
+  <div class="run-menu" id="runMenu" hidden>
+    <button type="button" data-mode="once">
+      <b>立即执行一次</b>
+      <em>把这一支从头跑一遍，已有的文件会跳过</em>
+    </button>
+    <div class="rm-sep"></div>
+    <div class="rm-label">定时执行</div>
+    <button type="button" data-mode="interval" data-every="900"><b>每 15 分钟</b></button>
+    <button type="button" data-mode="interval" data-every="3600"><b>每小时</b></button>
+    <button type="button" data-mode="interval" data-every="86400"><b>每天一次</b></button>
+    <div class="rm-sep"></div>
+    <button type="button" data-mode="watch">
+      <b>新素材自动跟随</b>
+      <em>上游一出现新文件就自动跑</em>
+    </button>
+    <button type="button" data-mode="manual" id="runStop" hidden>
+      <b>关闭自动</b>
+      <em>只保留手动执行</em>
+    </button>
+  </div>
+
+  <!-- 历史：每次真正动了文件才记一条 -->
+  <dialog id="histDlg">
+    <div class="dlg hist-dlg">
+      <div class="hist-head">
+        <h3>历史</h3>
+        <span class="hist-sub" id="histSub"></span>
+      </div>
+      <div class="hist-list" id="histList"></div>
+      <div class="dlg-actions">
+        <span class="spacer"></span>
+        <button type="button" class="primary" id="btnHistDone">关闭</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- 设置：目前只有校验开关，先占个位置 -->
+  <dialog id="setDlg">
+    <div class="dlg set-dlg">
+      <h3>设置</h3>
+      <label class="switch-row">
+        <input type="checkbox" id="chkVerify" />
+        <span class="switch-txt">
+          <b>拷完逐文件校验</b>
+          <em>写完再读回来比对 SHA-256。关掉能快一倍（约 1400 MB/s），但少一层「确实写对了」的保证。</em>
+        </span>
+      </label>
+      <div class="dlg-actions">
+        <span class="spacer"></span>
+        <button type="button" class="primary" id="btnSetDone">完成</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- 首次打开的引导 -->
+  <dialog id="tourDlg">
+    <div class="dlg tour">
+      <h3>三步跑起来</h3>
+      <ol class="tour-steps">
+        <li>
+          <span class="tour-n">1</span>
+          <div class="tour-txt">
+            <b>选起点</b>
+            <em>点画布上那张卡片，选你的存储卡或任意文件夹。选卡根目录就行——根下有 DCIM 的目录会按卡来扫，路径里不会多出 DCIM 那一层。</em>
+          </div>
+        </li>
+        <li>
+          <span class="tour-n">2</span>
+          <div class="tour-txt">
+            <b>接下游</b>
+            <em>从卡片右侧的 <b>＋</b> 拉一根线，松在空白处就地新建。同一个节点拉两根，就是照片走一边、视频走另一边。</em>
+          </div>
+        </li>
+        <li>
+          <span class="tour-n">3</span>
+          <div class="tour-txt">
+            <b>执行</b>
+            <em>点末端节点右下角的 <b>▶</b> 只跑这一支。也可以设成定时，或者让它在上游出现新素材时自己跑。</em>
+          </div>
+        </li>
+      </ol>
+      <p class="tour-foot">其它操作：空白处拖动平移，<b>Ctrl</b> + 滚轮缩放，双击空白新建一条支线。</p>
+      <div class="dlg-actions">
+        <span class="spacer"></span>
+        <button type="button" class="primary" id="btnTourDone">知道了</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- 接一个新节点：先问接什么，再去要参数 -->
+  <dialog id="addDlg">
+    <div class="dlg add-dlg">
+      <h3 id="addTitle">接一个节点</h3>
+      <div class="add-options">
+        <button type="button" class="add-opt" id="addCard">
+          <span class="add-ic card"></span>
+          <span class="add-txt">
+            <b>存储卡</b>
+            <em id="addCardHint">从插着的卡开始</em>
+          </span>
+        </button>
+        <button type="button" class="add-opt" id="addFolder">
+          <span class="add-ic folder"></span>
+          <span class="add-txt">
+            <b>文件夹</b>
+            <em>拷到本地目录，还能继续往后接</em>
+          </span>
+        </button>
+        <button type="button" class="add-opt" id="addImmich">
+          <span class="add-ic cloud"></span>
+          <span class="add-txt">
+            <b>Immich 图库</b>
+            <em>上传进图库，这一支到此结束</em>
+          </span>
+        </button>
+      </div>
+      <div class="dlg-actions">
+        <span class="spacer"></span>
+        <button type="button" class="ghost" id="btnAddCancel">取消</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="nodeDlg">
+    <form method="dialog" class="dlg">
+      <h3 id="dlgTitle">节点</h3>
+
+      <label class="field">
+        <span>名称</span>
+        <input id="inpName" type="text" spellcheck="false" />
+      </label>
+
+      <label class="field" id="pathField">
+        <span>文件夹</span>
+        <div class="row">
+          <input id="inpPath" type="text" spellcheck="false" placeholder="还没选" />
+          <button type="button" class="ghost" id="btnPick">选择</button>
+        </div>
+      </label>
+
+      <div id="immichField" hidden>
+        <label class="field">
+          <span>Immich 服务器</span>
+          <input id="inpServer" type="text" spellcheck="false" placeholder="http://192.168.1.10:2283" />
+        </label>
+        <label class="field">
+          <span>API Key</span>
+          <div class="row">
+            <input id="inpKey" type="text" spellcheck="false" placeholder="在 Immich 的 账户设置 → API 密钥 里创建" />
+            <button type="button" class="ghost" id="btnTest">测试</button>
+          </div>
+          <p class="field-hint" id="testHint"></p>
+        </label>
+      </div>
+
+      <div class="field-row">
+        <div class="field" id="parentField">
+          <span>上游节点</span>
+          <select id="selParent"></select>
+          <p class="field-hint" id="parentHint"></p>
+        </div>
+
+        <div class="field" id="filterField">
+          <span>收哪些</span>
+          <select id="selFilter"></select>
+          <p class="field-hint" id="filterHint"></p>
+        </div>
+      </div>
+
+      <div class="field" id="extField" hidden>
+        <span>扩展名</span>
+        <input id="inpExt" type="text" spellcheck="false" placeholder="nef, dng, mov" />
+      </div>
+
+      <div class="field" id="landingField">
+        <span>落点规则</span>
+        <select id="selLanding"></select>
+        <p class="field-hint" id="landingHint"></p>
+      </div>
+
+      <div class="field" id="tplField" hidden>
+        <span>模板</span>
+        <input id="inpTpl" type="text" spellcheck="false" placeholder="{yyyy}\{name}" />
+        <div class="chips" id="tokenChips"></div>
+      </div>
+
+      <div class="landing-preview" id="landingPreview">
+        <span class="lp-from">DSC_0001.NEF</span>
+        <span class="lp-arrow">→</span>
+        <span class="lp-to" id="lpTo">—</span>
+      </div>
+
+      <label class="field" id="actionField">
+        <span>流转方式</span>
+        <div class="seg">
+          <label><input type="radio" name="act" value="copy" checked /> <span>复制</span></label>
+          <label id="moveWrap"><input type="radio" name="act" value="move" id="rdoMove" /> <span>移动</span></label>
+        </div>
+        <p class="field-hint" id="actionHint" hidden></p>
+      </label>
+
+      <p class="field-hint" id="immichNote" hidden>
+        上传后由 Immich 另存一份，原文件不动；已上传过的会跳过。
+      </p>
+
+      <div class="dlg-actions">
+        <button type="button" class="danger" id="btnDelete">删除节点</button>
+        <span class="spacer"></span>
+        <button type="button" class="ghost" id="btnCancel">取消</button>
+        <button type="button" class="primary" id="btnSave">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!--
+  加载顺序：state 最先（其余文件要用它的全局状态与工具），boot 最后（init 依赖前面全部就位）。
+  经典 script 的顶层 let/const/function 在这些文件之间共享同一个全局作用域——
+  跨文件调用函数没问题，但顶层「立即执行」的代码必须排在依赖之后。
+-->
+<script src="state.js"></script>
+<script src="view.js"></script>
+<script src="canvas.js"></script>
+<script src="interact.js"></script>
+<script src="data.js"></script>
+<script src="dialogs.js"></script>
+<script src="flowrun.js"></script>
+<script src="boot.js"></script>
+</body>
+</html>
