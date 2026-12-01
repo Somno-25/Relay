@@ -294,7 +294,9 @@ async function saveNode() {
     delete node.landing;
     if (!node.name) node.name = 'Immich';
   } else if (node.type === 'folder') {
-    node.path = $('inpPath').value.trim();
+    const newPath = $('inpPath').value.trim();
+    if (newPath && !(await assertPathOK(newPath, node.id))) return;
+    node.path = newPath;
     node.parentId = $('selParent').value || null;
 
     node.filter = {

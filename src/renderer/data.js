@@ -120,6 +120,7 @@ async function addCardChild(parentId) {
     return;
   }
   const card = drives[0];
+  if (!(await assertPathOK(card.path, null))) return;
   const pos = placeNew(parentId, state.addingAt);
   state.addingAt = null;
 
@@ -144,6 +145,7 @@ async function addCardChild(parentId) {
 async function addFolderChild(parentId) {
   const folder = await window.api.pickFolder();
   if (!folder) return;
+  if (!(await assertPathOK(folder, null))) return;
 
   const parent = nodeById(parentId);
   const pos = placeNew(parentId, state.addingAt);

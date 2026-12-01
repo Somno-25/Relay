@@ -15,7 +15,9 @@ function openRunMenu(nodeId, anchor) {
   runMenuFor = nodeId;
 
   const menu = $('runMenu');
-  $('runStop').hidden = !(node.run && node.run.mode && node.run.mode !== 'manual');
+  // 菜单里的「关闭自动」和进度区的「停止」是两个按钮，ID 不能撞——
+  // 上一版撞在一起，$('runStop') 永远拿到进度区那个，「关闭自动」就永远隐身了
+  $('runStopAuto').hidden = !(node.run && node.run.mode && node.run.mode !== 'manual');
 
   menu.hidden = false;
   const r = anchor.getBoundingClientRect();

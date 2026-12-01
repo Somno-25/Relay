@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('api', {
   previewLanding: (landing) => ipcRenderer.invoke('landing:preview', landing),
   canMove: (payload) => ipcRenderer.invoke('flow:canMove', payload),
   cancelFlow: () => ipcRenderer.invoke('flow:cancel'),
+  checkPath: (payload) => ipcRenderer.invoke('path:check', payload),
   testImmich: (payload) => ipcRenderer.invoke('immich:test', payload),
 
   onFlowProgress: (cb) => ipcRenderer.on('flow:progress', (_e, d) => cb(d)),

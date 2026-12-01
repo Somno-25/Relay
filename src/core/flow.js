@@ -243,6 +243,28 @@ async function fillDates(files) {
  *
  * Immich 节点没有落点（它不写本地目录），所以只做筛选，不算 dest。
  */
+/**
+ * 上下游目录相同或互为父子 = 拷贝会写进自己的素材来源里：
+ * 文件数每轮翻倍，还会被当成新素材滚雪球。谁都不该建出这种流程。
+ * 返回冲突描述：'same' / 'inside'（b 在 a 里）/ 'outside'（a 在 b 里），无冲突为 null。
+ */
+function pathConflict(a, b) {
+  const norm = (p) => {
+    if (!p) return '';
+    let s = path.resolve(String(p)).toLowerCase().replace(/[\\/]+$/, '');
+    return /^[a-z]:$/.test(s) ? s + '\\' : s;
+  };
+  const A = norm(a);
+  const B = norm(b);
+  if (!A || !B) return null;
+  if (A === B) return 'same';
+  const sep = path.sep;
+  if (B.startsWith(A + sep) || A.startsWith(B + sep)) {
+    return A.length < B.length ? 'inside' : 'outside';
+  }
+  return null;
+}
+
 async function planEdge(from, to) {
   const remote = isImmich(to);
 
@@ -250,6 +272,18 @@ async function planEdge(from, to) {
     const err = new Error(`节点「${to.name}」还没设置文件夹`);
     err.code = 'NO_PATH';
     throw err;
+  }
+  if (!remote && from.path) {
+    const rel = pathConflict(from.path, to.path);
+    if (rel) {
+      const err = new Error(rel === 'same'
+        ? `「${from.name}」和「${to.name}」是同一个文件夹——把素材拷回它自己会滚雪球`
+        : rel === 'inside'
+          ? `「${to.name}」在「${from.name}」里面——拷进去的文件会被当成新素材，一轮一轮翻倍`
+          : `「${from.name}」在「${to.name}」里面——同理，素材来源和落点嵌套会滚雪球`);
+      err.code = 'PATH_CONFLICT';
+      throw err;
+    }
   }
 
   const collected = await collect(from);
@@ -324,7 +358,7 @@ async function countImmichPending(from, to) {
   let pending = 0;
   let bytes = 0;
   for (const f of files) {
-    if (ledger && ledger.isUploaded(f.src, f.size, f.mtimeMs)) continue;
+    if (ledger && ledger.isUploaded(f.src, f.size, f.mtimeMs, cfg.server)) continue;
     pending += 1;
     bytes += f.size;
   }
@@ -385,7 +419,7 @@ async function uploadEdge(from, to, opts = {}) {
   // 台账先筛掉确定传过的
   const todo = [];
   for (const f of files) {
-    if (ledger && ledger.isUploaded(f.src, f.size, f.mtimeMs)) {
+    if (ledger && ledger.isUploaded(f.src, f.size, f.mtimeMs, cfg.server)) {
       report.skipped.push(f.rel);
     } else {
       todo.push(f);
@@ -406,7 +440,7 @@ async function uploadEdge(from, to, opts = {}) {
     while (hashIdx < todo.length) {
       const f = todo[hashIdx];
       hashIdx += 1;
-      const cached = ledger && ledger.get(f.src, f.size, f.mtimeMs);
+      const cached = ledger && ledger.get(f.src, f.size, f.mtimeMs, cfg.server);
       let sum = cached && cached.sha1;
       if (!sum) {
         try {
@@ -415,7 +449,7 @@ async function uploadEdge(from, to, opts = {}) {
           report.failed.push({ name: f.rel, error: `读取失败：${err.message}` });
           continue;
         }
-        if (ledger) ledger.setChecksum(f.src, f.size, f.mtimeMs, sum);
+        if (ledger) ledger.setChecksum(f.src, f.size, f.mtimeMs, sum, cfg.server);
       }
       f.sha1 = sum;
       hashed.push(f);
@@ -483,7 +517,7 @@ async function uploadEdge(from, to, opts = {}) {
         report.duplicated += 1;
         // 内容相同的副本一起记账，下次不用再问
         for (const twin of byChecksum.get(f.sha1) || [f]) {
-          if (ledger) ledger.setUploaded(twin.src, twin.size, twin.mtimeMs, twin.sha1, v.assetId || '');
+          if (ledger) ledger.setUploaded(twin.src, twin.size, twin.mtimeMs, twin.sha1, v.assetId || '', cfg.server);
         }
       } else {
         report.failed.push({
@@ -553,7 +587,7 @@ async function uploadEdge(from, to, opts = {}) {
       }
       // 内容相同的副本一起记账，下次都跳过
       for (const twin of byChecksum.get(f.sha1) || [f]) {
-        if (ledger) ledger.setUploaded(twin.src, twin.size, twin.mtimeMs, twin.sha1, res.id);
+        if (ledger) ledger.setUploaded(twin.src, twin.size, twin.mtimeMs, twin.sha1, res.id, cfg.server);
       }
     } catch (err) {
       done = base;
@@ -795,6 +829,7 @@ function worthRecording(entry) {
 }
 
 module.exports = {
+  pathConflict,
   summarizeRun,
   worthRecording,
   runFlow,

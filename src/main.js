@@ -7,7 +7,7 @@ const { createStore } = require('./core/store');
 const { createLedger } = require('./core/ledger');
 const { findCards, volumeSerial } = require('./core/drives');
 const {
-  runFlow, summarizeRun, worthRecording, pendingByNode, chainIds, moveBlockers, setLedger,
+  runFlow, pathConflict, summarizeRun, worthRecording, pendingByNode, chainIds, moveBlockers, setLedger,
 } = require('./core/flow');
 const { decideInterval, decideWatch } = require('./core/scheduler');
 const immich = require('./core/immich');
@@ -387,6 +387,22 @@ function registerIpc() {
       return await pendingByNode(flow);
     } catch (err) {
       return { __error: err.message };
+    }
+  });
+
+  // 设置目录前先查一圈：和别的节点（尤其上下游）嵌套会滚雪球
+  ipcMain.handle('path:check', (_e, payload) => {
+    try {
+      const f = normalizeFlow(store.getFlow());
+      const exclude = payload && payload.excludeId;
+      for (const n of f.nodes) {
+        if (n.id === exclude || n.type === 'immich') continue;
+        const rel = pathConflict(payload && payload.path, n.path);
+        if (rel) return { conflict: rel, withNode: n.name };
+      }
+      return { conflict: null };
+    } catch (err) {
+      return { conflict: null, error: err.message };
     }
   });
 

@@ -109,6 +109,19 @@ function setStatus(text, kind) {
 
 let flashTimer = 0;
 
+/** 设目录前的最后一道闸：和其它节点的目录嵌套 = 素材来源和落点滚雪球 */
+async function assertPathOK(p, excludeId) {
+  const res = await window.api.checkPath({ path: p, excludeId });
+  if (res && res.conflict) {
+    const what = res.conflict === 'same' ? '同一个文件夹'
+      : res.conflict === 'inside' ? '在其它节点的文件夹里面'
+      : '包含了其它节点的文件夹';
+    setStatus(`目录和「${res.withNode}」嵌套（${what}）——会把拷进去的文件当成新素材，一轮一轮翻倍，换一个目录`, 'bad');
+    return false;
+  }
+  return true;
+}
+
 /** 一闪而过的提示：设置改完、复制路径这类，不该一直挂在底部 */
 function flash(text, kind) {
   setStatus(text, kind);

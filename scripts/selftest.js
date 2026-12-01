@@ -15,7 +15,7 @@ const { decideInterval, decideWatch, everyMsOf } = require('../src/core/schedule
 const { normalizeFlow, edgeList, childrenOf } = require('../src/core/model');
 const {
   collect, planEdge, countPending, transfer, pendingByNode, runFlow, uploadEdge,
-  summarizeRun, worthRecording, setLedger,
+  summarizeRun, worthRecording, pathConflict, setLedger,
 } = require('../src/core/flow');
 const { createLedger } = require('../src/core/ledger');
 const immich = require('../src/core/immich');
@@ -354,6 +354,39 @@ async function main() {
   assert.strictEqual(decideWatch(T + 60000, T, 60000).run, false, '没到检查点不该查');
   pass += 1;
   console.log('✓ 自动执行时机  首次上弦 / 到点执行 / 挂机不补跑 / 间隔有下限');
+
+  // 15. 目录嵌套 = 素材来源和落点滚雪球，计划阶段就要拦住
+  const nestFrom = { id: 'nf', type: 'folder', name: '上游', path: path.join(tmp, 'nest-src'), parentId: null };
+  const nestSame = { id: 'ns', type: 'folder', name: '同目录', path: nestFrom.path, parentId: 'nf' };
+  const nestInside = { id: 'ni', type: 'folder', name: '里面', path: path.join(nestFrom.path, 'inside'), parentId: 'nf' };
+  for (const [label, to] of [['同目录', nestSame], ['子目录', nestInside]]) {
+    let err = null;
+    try { await planEdge(nestFrom, to); } catch (e) { err = e; }
+    assert.ok(err && err.code === 'PATH_CONFLICT', `${label}应被拦下，实际：${err ? err.code : '没有报错'}`);
+  }
+  assert.strictEqual(pathConflict('E:////A', 'E:////A////B'), 'inside', '子目录应判 inside');
+  assert.strictEqual(pathConflict('E:////A////B', 'E:////A'), 'outside', '父目录应判 outside');
+  assert.strictEqual(pathConflict('E:////A', 'E:////B'), null, '兄弟目录不冲突');
+  assert.strictEqual(pathConflict('E:////A////', 'E:////A'), 'same', '尾斜杠应归一化');
+  // 合法的边不受影响
+  const okPlan = await planEdge(nestFrom, { id: 'nok', type: 'folder', name: '外面', path: path.join(tmp, 'nest-out'), parentId: 'nf' });
+  assert.ok(okPlan.files.length === 0, '外部落点应正常规划');
+  pass += 1;
+  console.log('✓ 目录嵌套拦截  同目录 / 子目录 / 父目录，外部落点不受影响');
+
+  // 16. 台账按服务器隔离：换服务器后台账失效，不会漏传
+  const led = createLedger(path.join(tmp, 'ledger-server.json'));
+  led.setUploaded(path.join(tmp, 'x.NEF'), 100, 1000, 'shaA', 'asset-1', 'https://old-server');
+  assert.strictEqual(led.isUploaded(path.join(tmp, 'x.NEF'), 100, 1000, 'https://old-server'), true,
+    '同一服务器应命中');
+  assert.strictEqual(led.isUploaded(path.join(tmp, 'x.NEF'), 100, 1000, 'https://new-server'), false,
+    '换了服务器必须视为没传过，否则照片会静默丢失');
+  // checksum 记录同样按服务器隔离
+  led.setChecksum(path.join(tmp, 'y.NEF'), 100, 1000, 'shaB', 'https://old-server');
+  assert.strictEqual(led.get(path.join(tmp, 'y.NEF'), 100, 1000, 'https://new-server'), null,
+    'checksum 记录也不该跨服务器命中');
+  pass += 1;
+  console.log('✓ 台账按服务器隔离  换服务器自动失效');
 
   /* ---------------- Immich ---------------- */
 
