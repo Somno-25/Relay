@@ -44,11 +44,13 @@ async function findCards() {
 /** 卷序列号。用来认出「同一张卡」，防止重复导入。 */
 function volumeSerial(drive) {
   return new Promise((resolve) => {
-    const letter = String(drive).replace(':', '');
-    execFile('vol', [letter], { windowsHide: true }, (err, stdout) => {
+    const m = /^([A-Za-z])/.exec(String(drive || '').trim());
+    if (!m) return resolve('');
+    // vol 是 cmd.exe 内置命令（不是独立 exe），必须通过 cmd /d /c 调用且盘符需带冒号
+    execFile('cmd.exe', ['/d', '/c', 'vol', `${m[1]}:`], { windowsHide: true }, (err, stdout) => {
       if (err) return resolve('');
-      const m = String(stdout).match(SERIAL_RE);
-      resolve(m ? m[1].toUpperCase() : '');
+      const hit = String(stdout).match(SERIAL_RE);
+      resolve(hit ? hit[1].toUpperCase() : '');
     });
   });
 }

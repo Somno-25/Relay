@@ -135,6 +135,7 @@ function normalizeFlow(flow) {
       n.immich = {
         server: String(cfg.server || ''),
         apiKey: String(cfg.apiKey || ''),
+        insecure: !!cfg.insecure,
       };
       if (!n.filter || !n.filter.mode) n.filter = { mode: 'all', ext: '' };
       else n.filter = normalizeFilter(n.filter);

@@ -154,8 +154,15 @@ function startNodeDrag(e, node, el) {
 function canConnect(from, side, target) {
   if (!target || !from) return false;
   if (target.id === from.id) return false;
-  if (subtreeIds(from.id).has(target.id)) return false; // 会成环
-  if (side === 'in' && target.type === 'immich') return false; // 上传是终点，不能当上游
+  if (side === 'out') {
+    // 实际执行 target.parentId = from.id：不能把自己的祖先接到自己下面，否则成环
+    if (from.type === 'immich') return false;
+    if (subtreeIds(target.id).has(from.id)) return false;
+    return true;
+  }
+  // side === 'in'：实际执行 from.parentId = target.id：不能挂到自己子孙或图库下面
+  if (target.type === 'immich') return false;
+  if (subtreeIds(from.id).has(target.id)) return false;
   return true;
 }
 
@@ -210,16 +217,35 @@ async function onLinkUp(e) {
     return;
   }
 
+  /** 拖线改上游后若与兄弟分支重叠，不能保留「移动」以免运行时报错或抽空源 */
+  const guardMoveAfterReparent = async (child) => {
+    if (child.action !== 'move' || !child.parentId) return '';
+    try {
+      const res = await window.api.canMove({
+        flow: state.flow,
+        nodeId: child.id,
+        parentId: child.parentId,
+        filter: child.filter,
+      });
+      if (res && res.blocker) {
+        child.action = 'copy';
+        return `（与「${res.blocker.name}」素材重叠，已自动改回复制）`;
+      }
+    } catch { /* ignore */ }
+    return '';
+  };
+
   if (l.side === 'out') {
     if (target) {
       if (!canConnect(l.node, 'out', target)) {
-        setStatus('不能连到自己的下游', 'bad');
+        setStatus('不能连成闭环（对方已是自己的上游）', 'bad');
         return;
       }
       target.parentId = l.node.id;
+      const note = await guardMoveAfterReparent(target);
       await saveFlow();
       render();
-      setStatus(`已将「${target.name}」接到「${l.node.name}」下游`, '');
+      setStatus(`已将「${target.name}」接到「${l.node.name}」下游${note}`, '');
     } else {
       // 拖到空白：就地新建，落点就是松开的地方
       openAddDialog(l.node.id, screenToWorld(e.clientX, e.clientY));
@@ -234,9 +260,10 @@ async function onLinkUp(e) {
       return;
     }
     l.node.parentId = target.id;
+    const note = await guardMoveAfterReparent(l.node);
     await saveFlow();
     render();
-    setStatus(`已将「${l.node.name}」的上游改为「${target.name}」`, '');
+    setStatus(`已将「${l.node.name}」的上游改为「${target.name}」${note}`, '');
   } else if (l.node.parentId) {
     // 把线头扔在空白处 = 断开
     l.node.parentId = null;

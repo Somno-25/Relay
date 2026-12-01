@@ -354,6 +354,7 @@ async function countPending(from, to) {
  * 台账漏判的（比如别处也传过）由上传前的 bulk-check 兜住，不会重复传。
  */
 async function countImmichPending(from, to) {
+  const cfg = to.immich || {};
   const { files, filtered, upstream } = await planEdge(from, to);
   let pending = 0;
   let bytes = 0;
@@ -438,6 +439,10 @@ async function uploadEdge(from, to, opts = {}) {
   const hashed = [];
   const hashWorker = async () => {
     while (hashIdx < todo.length) {
+      if (opts.isCancelled && opts.isCancelled()) {
+        report.cancelled = true;
+        return;
+      }
       const f = todo[hashIdx];
       hashIdx += 1;
       const cached = ledger && ledger.get(f.src, f.size, f.mtimeMs, cfg.server);
@@ -467,6 +472,14 @@ async function uploadEdge(from, to, opts = {}) {
     }
   };
   await Promise.all(Array.from({ length: Math.min(3, todo.length) }, hashWorker));
+
+  if (report.cancelled || (opts.isCancelled && opts.isCancelled())) {
+    report.cancelled = true;
+    if (onProgress) {
+      onProgress({ phase: 'done', kind: 'immich', from: from.name, to: to.name, bytesDone: 0, bytesTotal: 0 });
+    }
+    return report;
+  }
 
   if (!hashed.length) {
     if (onProgress) {
@@ -502,9 +515,21 @@ async function uploadEdge(from, to, opts = {}) {
       server: cfg.server,
       apiKey: cfg.apiKey,
       items: uniqueList.map((f, i) => ({ id: String(i), checksum: f.sha1 })),
+      insecure: !!cfg.insecure,
     });
   } catch (err) {
-    // 查重失败就退化成「全部上传」，让 Immich 自己的 checksum 兜底
+    // 鉴权失败、证书错误、服务器连不上属于确定性故障：直接中止，别对几百个文件逐一撞墙
+    if (
+      err.status === 401
+      || err.status === 403
+      || err.selfSigned
+      || err.code === 'ECONNREFUSED'
+      || err.code === 'ENOTFOUND'
+      || err.code === 'EHOSTUNREACH'
+    ) {
+      throw err;
+    }
+    // 其余（如旧版接口不兼容）退化成「全部上传」，让 Immich 自己的 checksum 兜底
     verdict = new Map();
   }
 
@@ -570,6 +595,7 @@ async function uploadEdge(from, to, opts = {}) {
         modifiedAt: new Date(f.mtimeMs || Date.now()),
         // 大视频要给足时间：按 2MB/s 的保守速度估，最少 5 分钟
         timeout: Math.max(5 * 60 * 1000, Math.ceil(f.size / (2 * 1024 * 1024)) * 1000),
+        insecure: !!cfg.insecure,
         onBytes: (n) => {
           sent += n;
           done = base + sent;
@@ -681,6 +707,7 @@ async function transfer(from, to, opts = {}) {
     }
     touched.set(destKey, f.src);
 
+    const base = done;
     try {
       const st = await fsp.stat(dst).catch(() => null);
       if (st && st.size === f.size) {
@@ -691,7 +718,6 @@ async function transfer(from, to, opts = {}) {
       }
 
       emit('copy');
-      const base = done;
       let sent = 0;
       await copyOne({
         src: f.src,
@@ -711,9 +737,15 @@ async function transfer(from, to, opts = {}) {
       report.bytes += f.size; // 只算真正写进去的，跳过的体积不计入
 
       if (action === 'move') {
-        await fsp.unlink(f.src).catch(() => {});
+        try {
+          await fsp.unlink(f.src);
+        } catch (unlinkErr) {
+          // 目标已落盘校验通过，但删源失败（写保护卡、文件被占用）必须说出来，不能静默装作移走了
+          report.failed.push({ name: f.dest, error: `已拷贝，但删除源文件失败：${unlinkErr.message}` });
+        }
       }
     } catch (err) {
+      done = base;
       report.failed.push({ name: f.dest, error: err.message });
     }
   }
@@ -758,20 +790,47 @@ async function runFlow(flow, opts = {}) {
     }
   }
 
+  // 整条链上任意祖先与后代的目录嵌套都会形成多跳滚雪球（A → B → C 且 C 在 A 内），先统一拦截
+  const byId = new Map(f.nodes.map((n) => [n.id, n]));
+  for (const { to } of edges) {
+    if (isImmich(to) || !to.path) continue;
+    let cur = to.parentId ? byId.get(to.parentId) : null;
+    let guard = 0;
+    while (cur && guard <= f.nodes.length) {
+      if (!isImmich(cur) && cur.path) {
+        const rel = pathConflict(cur.path, to.path);
+        if (rel) {
+          const err = new Error(rel === 'same'
+            ? `「${cur.name}」和「${to.name}」是同一个文件夹——把素材拷回它自己会滚雪球`
+            : rel === 'inside'
+              ? `「${to.name}」在「${cur.name}」里面——拷进去的文件会被当成新素材，一轮一轮翻倍`
+              : `「${cur.name}」在「${to.name}」里面——素材来源和落点嵌套会滚雪球`);
+          err.code = 'PATH_CONFLICT';
+          throw err;
+        }
+      }
+      cur = cur.parentId ? byId.get(cur.parentId) : null;
+      guard += 1;
+    }
+  }
+
   clearCardCache();
 
   const reports = [];
   for (const { from, to } of edges) {
+    if (opts.isCancelled && opts.isCancelled()) break;
     // 上传是终点动作，没有「落到哪个目录」这回事
     const r = isImmich(to)
-      ? await uploadEdge(from, to, { onProgress: opts.onProgress })
+      ? await uploadEdge(from, to, { onProgress: opts.onProgress, isCancelled: opts.isCancelled })
       : await transfer(from, to, {
         verify: opts.verify,
         action: to.action || 'copy',
         onProgress: opts.onProgress,
+        isCancelled: opts.isCancelled,
       });
     reports.push(r);
     opts.onEdgeDone && opts.onEdgeDone(r);
+    if (r.cancelled) break;
   }
   return reports;
 }

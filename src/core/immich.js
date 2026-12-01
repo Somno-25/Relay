@@ -128,28 +128,28 @@ function rawRequest({ method, url, headers, body, timeout = 30000, insecure = fa
 }
 
 /**
- * 遇到证书问题自动降级重试一次 —— 只对自签证书这类情况，其他错误照常抛出。
+ * 发起 HTTP 请求。
  *
- * 但带流式 body 的请求不能重试：文件流已经读掉一部分，
- * 重放只会把半截文件发出去。这种情况直接报错，让用户去处理证书。
+ * 之前非流式请求遇自签证书会自动降级重试，而流式上传不能重试——
+ * 结果是「测试连接」绿灯、真正上传却报错，行为分裂。
+ * 现在统一由显式开关 insecure 控制：未开启时测试与上传同样报证书错，
+ * 开启后两者统一信任自签证书。
  */
 async function request(opts) {
   try {
     return await rawRequest(opts);
   } catch (err) {
-    if (!CERT_ERRORS.has(err.code)) throw err;
-
-    const streaming = opts.body && typeof opts.body.pipe === 'function';
-    if (streaming) {
-      const e = new Error('服务器证书不受信任（自签证书常见）。请给 Immich 配好有效证书，或改用 http 地址');
+    if (CERT_ERRORS.has(err.code) && !opts.insecure) {
+      const e = new Error('服务器证书不受信任（自签证书常见）。请改用 http 地址，或在节点设置里勾选「允许自签证书」');
       e.code = err.code;
+      e.selfSigned = true;
       throw e;
     }
-    return rawRequest({ ...opts, insecure: true });
+    throw err;
   }
 }
 
-async function jsonRequest({ server, apiKey, method = 'GET', p, data, timeout }) {
+async function jsonRequest({ server, apiKey, method = 'GET', p, data, timeout, insecure = false }) {
   const headers = {
     Accept: 'application/json',
     'x-api-key': apiKey || '',
@@ -160,7 +160,7 @@ async function jsonRequest({ server, apiKey, method = 'GET', p, data, timeout })
     headers['Content-Type'] = 'application/json';
     headers['Content-Length'] = body.length;
   }
-  const res = await request({ method, url: apiUrl(server, p), headers, body, timeout });
+  const res = await request({ method, url: apiUrl(server, p), headers, body, timeout, insecure });
   let parsed = null;
   try {
     parsed = res.text ? JSON.parse(res.text) : null;
@@ -183,19 +183,22 @@ function apiError(res, fallback) {
  * 验证服务器地址与 API Key 是否可用。
  * 版本端点在新旧版本里改过名，两个都试。
  */
-async function ping({ server, apiKey }) {
+async function ping({ server, apiKey, insecure = false }) {
   if (!normalizeServer(server)) return { ok: false, error: '还没填服务器地址' };
   if (!apiKey) return { ok: false, error: '还没填 API Key' };
 
   let version = '';
   for (const p of ['/server/about', '/server-info']) {
     try {
-      const res = await jsonRequest({ server, apiKey, p, timeout: 8000 });
+      const res = await jsonRequest({ server, apiKey, p, timeout: 8000, insecure });
       if (res.status === 200 && res.json) {
         version = res.json.version || res.json.versionString || '';
         if (version) break;
       }
     } catch (err) {
+      if (err.selfSigned) {
+        return { ok: false, selfSigned: true, error: err.message };
+      }
       if (err.code === 'ECONNREFUSED' || err.code === 'ENOTFOUND') {
         return { ok: false, error: `连不上服务器：${err.message}` };
       }
@@ -203,7 +206,7 @@ async function ping({ server, apiKey }) {
   }
 
   try {
-    const me = await jsonRequest({ server, apiKey, p: '/users/me', timeout: 8000 });
+    const me = await jsonRequest({ server, apiKey, p: '/users/me', timeout: 8000, insecure });
     if (me.status === 401 || me.status === 403) {
       return { ok: false, error: 'API Key 无效或没有权限' };
     }
@@ -215,7 +218,7 @@ async function ping({ server, apiKey }) {
       isAdmin: !!(me.json && me.json.isAdmin),
     };
   } catch (err) {
-    return { ok: false, error: err.message };
+    return { ok: false, selfSigned: !!err.selfSigned, error: err.message };
   }
 }
 
@@ -241,7 +244,7 @@ function sha1File(file, onBytes) {
  * 批量问 Immich：这些 checksum 里哪些已经有了。
  * @returns {Map<string, {action:string, assetId?:string, reason?:string}>} 以 checksum 为键
  */
-async function bulkCheck({ server, apiKey, items }) {
+async function bulkCheck({ server, apiKey, items, insecure = false }) {
   const out = new Map();
   const CHUNK = 100;
   for (let i = 0; i < items.length; i += CHUNK) {
@@ -253,6 +256,7 @@ async function bulkCheck({ server, apiKey, items }) {
       p: '/assets/bulk-upload-check',
       data: { assets: slice.map((it) => ({ id: it.id, checksum: it.checksum })) },
       timeout: 60000,
+      insecure,
     });
     if (res.status === 401 || res.status === 403) throw apiError(res, 'API Key 没有上传权限');
     if (res.status !== 200) throw apiError(res, '查重请求失败');
@@ -285,8 +289,9 @@ function multipartBody({ fields, filePath, fileName, mime, boundary, size, onByt
   const head = [];
   for (const [k, v] of Object.entries(fields)) {
     if (v === undefined || v === null || v === '') continue;
+    const safeVal = String(v).replace(/[\r\n]+/g, ' ');
     head.push(
-      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`, 'utf8')
+      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${safeVal}\r\n`, 'utf8')
     );
   }
   head.push(
@@ -329,6 +334,7 @@ async function uploadAsset({
   modifiedAt,
   onBytes,
   timeout = 0,
+  insecure = false,
 }) {
   const boundary = `----photoflow${crypto.randomBytes(12).toString('hex')}`;
   const name = fileName || path.basename(filePath);
@@ -340,7 +346,7 @@ async function uploadAsset({
     deviceId: DEVICE_ID,
     fileCreatedAt: created,
     fileModifiedAt: modified,
-    filename: name,
+    filename: escapeName(name),
     isFavorite: 'false',
   };
 
@@ -369,6 +375,7 @@ async function uploadAsset({
     headers,
     body: stream,
     timeout,
+    insecure,
   });
 
   if (res.status === 401 || res.status === 403) throw apiError(res, 'API Key 没有上传权限');

@@ -192,6 +192,11 @@ async function syncMoveAvailability() {
   }
 }
 
+function syncParentHint() {
+  const val = $('selParent').value;
+  $('parentHint').textContent = val ? '改上游会移动整条分支' : '作为起点节点（无上游）';
+}
+
 function openNodeDialog(id) {
   const node = nodeById(id);
   if (!node) return;
@@ -203,6 +208,8 @@ function openNodeDialog(id) {
   $('dlgTitle').textContent = isImmich ? 'Immich 图库' : '文件夹';
   $('inpName').value = node.name || '';
   $('inpPath').value = node.path || '';
+  $('pathHint').textContent = '';
+  $('pathHint').hidden = true;
 
   // 三种节点的表单完全不同：路径 / 服务器 / 都不是
   $('pathField').hidden = !isFolder;
@@ -220,6 +227,9 @@ function openNodeDialog(id) {
   if (isImmich) {
     $('inpServer').value = (node.immich && node.immich.server) || '';
     $('inpKey').value = (node.immich && node.immich.apiKey) || '';
+    $('inpKey').type = 'password';
+    $('btnKeyToggle').textContent = '显示';
+    $('chkInsecure').checked = !!(node.immich && node.immich.insecure);
     $('testHint').textContent = '';
     $('testHint').className = 'field-hint';
   }
@@ -230,24 +240,24 @@ function openNodeDialog(id) {
     const candidates = state.flow.nodes.filter((n) => !banned.has(n.id) && n.type !== 'immich');
     const sel = $('selParent');
     sel.innerHTML = '';
+
+    // 始终保留「无（作为起点）」选项：否则多支线场景下编辑起点卡片时，
+    // select 会自动落到 candidates[0]，点保存就会把整条起点树静默挂到别的节点下面
+    const noneOpt = document.createElement('option');
+    noneOpt.value = '';
+    noneOpt.textContent = '（无 · 作为起点）';
+    sel.appendChild(noneOpt);
+
     for (const c of candidates) {
       const o = document.createElement('option');
       o.value = c.id;
       o.textContent = c.name;
       sel.appendChild(o);
     }
-    if (!candidates.length) {
-      const o = document.createElement('option');
-      o.value = '';
-      o.textContent = '（没有可选的上游）';
-      sel.appendChild(o);
-    }
     sel.value = node.parentId && candidates.some((c) => c.id === node.parentId)
       ? node.parentId
-      : (candidates[0] ? candidates[0].id : '');
-    $('parentHint').textContent = candidates.length > 1
-      ? '改上游会移动整条分支'
-      : '从这张卡开始';
+      : '';
+    syncParentHint();
 
     const f = filterOf(node);
     $('selFilter').value = f.mode;
@@ -282,6 +292,7 @@ async function saveNode() {
     node.immich = {
       server: $('inpServer').value.trim(),
       apiKey: $('inpKey').value.trim(),
+      insecure: !!$('chkInsecure').checked,
     };
     node.parentId = $('selParent').value || null;
     node.filter = {
@@ -295,7 +306,8 @@ async function saveNode() {
     if (!node.name) node.name = 'Immich';
   } else if (node.type === 'folder') {
     const newPath = $('inpPath').value.trim();
-    if (newPath && !(await assertPathOK(newPath, node.id))) return;
+    // 报错直接显示在弹窗内路径输入框下方，不再写到底层被遮罩挡住的状态栏
+    if (newPath && !(await assertPathOK(newPath, node.id, $('pathHint')))) return;
     node.path = newPath;
     node.parentId = $('selParent').value || null;
 

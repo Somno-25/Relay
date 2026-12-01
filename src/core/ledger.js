@@ -17,6 +17,7 @@
  * 没有这个维度的话，从测试服务器切到正式服务器，所有照片都会被台账判成「已传」而漏传。
  */
 const fs = require('fs');
+const fsp = fs.promises;
 const path = require('path');
 
 const MAX_ENTRIES = 200000;
@@ -25,6 +26,7 @@ function createLedger(file) {
   let data = { version: 1, files: {} };
   let dirty = false;
   let timer = null;
+  let writing = false;
 
   try {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -34,7 +36,11 @@ function createLedger(file) {
   }
 
   function normServer(server) {
-    return String(server || '').trim().replace(/[\\/]+$/, '').toLowerCase();
+    let s = String(server || '').trim();
+    if (!s) return '';
+    // 与 immich.normalizeServer 保持同口径：缺协议头补 http://，否则 'nas:2283' 和 'http://nas:2283' 会算成两套键
+    if (!/^https?:\/\//i.test(s)) s = `http://${s}`;
+    return s.replace(/[\\/]+$/, '').toLowerCase();
   }
 
   function keyOf(p, server) {
@@ -44,9 +50,23 @@ function createLedger(file) {
     return srv ? srv + '|' + abs : abs;
   }
 
+  function trimEntries() {
+    const keys = Object.keys(data.files);
+    if (keys.length <= MAX_ENTRIES) return 0;
+    // 台账没有时间戳成本低，FIFO 丢最老的键即可（对象键顺序即插入顺序）
+    const drop = keys.length - MAX_ENTRIES;
+    for (let i = 0; i < drop; i += 1) delete data.files[keys[i]];
+    return drop;
+  }
+
   function flush() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
     if (!dirty) return;
     dirty = false;
+    trimEntries();
     try {
       const tmp = `${file}.tmp`;
       fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -57,12 +77,30 @@ function createLedger(file) {
     }
   }
 
+  async function flushAsync() {
+    if (!dirty || writing) return;
+    writing = true;
+    dirty = false;
+    trimEntries();
+    try {
+      const tmp = `${file}.tmp`;
+      await fsp.mkdir(path.dirname(file), { recursive: true });
+      await fsp.writeFile(tmp, JSON.stringify(data), 'utf8');
+      await fsp.rename(tmp, file);
+    } catch {
+      /* 台账写失败不该让流转失败，下次再写 */
+    } finally {
+      writing = false;
+      if (dirty) mark();
+    }
+  }
+
   function mark() {
     dirty = true;
     if (timer) return;
     timer = setTimeout(() => {
       timer = null;
-      flush();
+      flushAsync();
     }, 1200);
     if (timer.unref) timer.unref();
   }
@@ -77,29 +115,39 @@ function createLedger(file) {
       return e;
     },
 
-    /** 记 checksum（可能还没上传成功，此时 assetId 为空） */
+    /** 记 checksum（可能还没上传成功，此时 uploaded 为 false） */
     setChecksum(p, size, mtimeMs, sha1, server) {
       const k = keyOf(p, server);
-      const prev = data.files[k] || {};
-      data.files[k] = { size, mtimeMs, sha1, assetId: prev.assetId || '' };
+      const prev = data.files[k];
+      const sameVersion = prev
+        && prev.size === size
+        && Math.abs((prev.mtimeMs || 0) - (mtimeMs || 0)) <= 1
+        && prev.sha1 === sha1;
+      data.files[k] = {
+        size,
+        mtimeMs,
+        sha1,
+        assetId: sameVersion ? (prev.assetId || '') : '',
+        uploaded: sameVersion ? !!(prev.uploaded || prev.assetId) : false,
+      };
       mark();
       return data.files[k];
     },
 
     setUploaded(p, size, mtimeMs, sha1, assetId, server) {
       const k = keyOf(p, server);
-      data.files[k] = { size, mtimeMs, sha1, assetId: assetId || '' };
+      data.files[k] = { size, mtimeMs, sha1, assetId: assetId || '', uploaded: true };
       mark();
     },
 
     /** 服务端说「已经有了」，也记一笔，省掉下次上传 */
-    markUploaded(p, size, mtimeMs, sha1, assetId) {
-      this.setUploaded(p, size, mtimeMs, sha1, assetId);
+    markUploaded(p, size, mtimeMs, sha1, assetId, server) {
+      this.setUploaded(p, size, mtimeMs, sha1, assetId, server);
     },
 
     isUploaded(p, size, mtimeMs, server) {
       const e = this.get(p, size, mtimeMs, server);
-      return !!(e && e.assetId);
+      return !!(e && (e.uploaded || e.assetId));
     },
 
     /**
@@ -119,12 +167,8 @@ function createLedger(file) {
     },
 
     trim() {
-      const keys = Object.keys(data.files);
-      if (keys.length <= MAX_ENTRIES) return 0;
-      // 台账没有时间戳成本低，FIFO 丢最老的键即可（对象键顺序即插入顺序）
-      const drop = keys.length - MAX_ENTRIES;
-      for (let i = 0; i < drop; i += 1) delete data.files[keys[i]];
-      mark();
+      const drop = trimEntries();
+      if (drop) mark();
       return drop;
     },
 
@@ -132,7 +176,7 @@ function createLedger(file) {
       const all = Object.values(data.files);
       return {
         total: all.length,
-        uploaded: all.filter((e) => e.assetId).length,
+        uploaded: all.filter((e) => e.uploaded || e.assetId).length,
       };
     },
 

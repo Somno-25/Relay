@@ -10,6 +10,8 @@ const assert = require('assert');
 
 const { makePng } = require('../src/core/icon');
 const { createStore } = require('../src/core/store');
+const { copyOne } = require('../src/core/copy');
+const { volumeSerial } = require('../src/core/drives');
 const { resolveRel, requiresDate } = require('../src/core/landing');
 const { decideInterval, decideWatch, everyMsOf } = require('../src/core/scheduler');
 const { normalizeFlow, edgeList, childrenOf } = require('../src/core/model');
@@ -21,6 +23,7 @@ const { createLedger } = require('../src/core/ledger');
 const immich = require('../src/core/immich');
 const http = require('http');
 const crypto = require('crypto');
+const vm = require('vm');
 
 async function main() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'photocopy-test-'));
@@ -168,11 +171,13 @@ async function main() {
   assert.strictEqual(requiresDate({ mode: 'flat' }), false);
   assert.strictEqual(requiresDate({ mode: 'date' }), true);
 
-  // 占位符解析成空串时不能留下多余分隔符；.. 也不能穿出根目录
+  // 占位符解析成空串时不能留下多余分隔符；.. 也不能穿出根目录；大写占位符与 requiresDate 保持一致
   assert.strictEqual(resolveRel(root, { mode: 'custom', template: '{dir}\\{name}' }), 'DSC_0009.NEF');
   assert.strictEqual(resolveRel(root, { mode: 'custom', template: '..\\..\\{name}' }), 'DSC_0009.NEF');
+  assert.strictEqual(requiresDate({ mode: 'custom', template: '{YYYY}\\{name}' }), true);
+  assert.strictEqual(resolveRel(root, { mode: 'custom', template: '{YYYY}\\{name}' }), `2026${path.sep}DSC_0009.NEF`);
   pass += 1;
-  console.log(`✓ 落点规则  ${cases.length} 种预设 + 越界防护`);
+  console.log(`✓ 落点规则  ${cases.length} 种预设 + 越界与大小写防护`);
 
   // 7. 老流程（线性链、没有 parentId）自动迁移成树，并补齐默认值
   const legacy = {
@@ -483,12 +488,228 @@ async function main() {
   pass += 1;
   console.log('✓ 图库没配置时明确报错');
 
+  // 17. Immich 待办统计（countImmichPending / pendingByNode）+ 协议头归一化 + 无 assetId 也能命中台账
+  const imLedger = createLedger(path.join(tmp, 'ledger-pending.json'));
+  setLedger(imLedger);
+  const imPendingFlow = normalizeFlow({
+    nodes: [
+      { id: 'f', type: 'folder', name: '01_RAW', path: srcDir, parentId: null },
+      {
+        id: 'i', type: 'immich', name: 'Immich', parentId: 'f',
+        filter: { mode: 'all', ext: '' },
+        immich: { server: `127.0.0.1:${fake.port}`, apiKey: 'API_test' },
+      },
+    ],
+  });
+  const pBefore = await pendingByNode(imPendingFlow);
+  assert.ok(pBefore.i && !pBefore.i.error, `Immich 待办统计不应报错：${pBefore.i && pBefore.i.error}`);
+  assert.strictEqual(pBefore.i.pending, 4, `上传前应有 4 个待上传，实际 ${pBefore.i.pending}`);
+  // 写入带 http:// 的服务器且 assetId 为空（模拟 201 空 body），无协议头的配置也应命中同一台账
+  const aPath = path.join(srcDir, 'A.NEF');
+  const aStat = fs.statSync(aPath);
+  imLedger.setUploaded(aPath, aStat.size, aStat.mtimeMs, 'sha-a', '', `http://127.0.0.1:${fake.port}/`);
+  const pAfter = await pendingByNode(imPendingFlow);
+  assert.strictEqual(pAfter.i.pending, 3, `命中台账后应剩 3 个待上传，实际 ${pAfter.i.pending}`);
+  // 文件被改写后 setChecksum 不得继承旧版本的 uploaded/assetId
+  imLedger.setChecksum(aPath, aStat.size + 1, aStat.mtimeMs + 1000, 'sha-new', `http://127.0.0.1:${fake.port}`);
+  assert.strictEqual(imLedger.isUploaded(aPath, aStat.size + 1, aStat.mtimeMs + 1000, `127.0.0.1:${fake.port}`), false,
+    '文件变更后 setChecksum 不应继承旧的已上传标记');
+  pass += 1;
+  console.log('✓ Immich 待办统计  协议头归一化 / 空 assetId 命中 / 改写失效');
+
+  // 18. 鉴权失败（401）时 bulkCheck 直接中止，不该对所有文件逐个重试上传
+  setLedger(null);
+  const beforeAuthFail = fake.state.uploads.length;
+  let authErr = null;
+  try {
+    await uploadEdge(upFrom, { ...upTo, immich: { server: `http://127.0.0.1:${fake.port}`, apiKey: 'BAD_KEY' } }, {});
+  } catch (err) {
+    authErr = err;
+  }
+  assert.ok(authErr && authErr.status === 401, `无效 Key 应直接 401 中止，实际：${authErr && authErr.message}`);
+  assert.strictEqual(fake.state.uploads.length, beforeAuthFail, '401 后不应继续逐个发起上传');
+  pass += 1;
+  console.log('✓ Immich 鉴权失败直接中止，不雪崩重试');
+
+  // 19. runFlow 取消信号透传：中途取消应停止当前边并跳过后续边
+  const cancelRoot = path.join(tmp, 'cancel');
+  const cSrc = path.join(cancelRoot, 'src');
+  const cMid = path.join(cancelRoot, 'mid');
+  const cEnd = path.join(cancelRoot, 'end');
+  fs.mkdirSync(cSrc, { recursive: true });
+  for (let i = 1; i <= 4; i += 1) fs.writeFileSync(path.join(cSrc, `C_${i}.NEF`), Buffer.alloc(1024, i));
+  const cancelFlow = normalizeFlow({
+    nodes: [
+      { id: 'c1', type: 'folder', name: '源', path: cSrc, parentId: null },
+      { id: 'c2', type: 'folder', name: '中转', path: cMid, parentId: 'c1', landing: { mode: 'mirror' } },
+      { id: 'c3', type: 'folder', name: '终点', path: cEnd, parentId: 'c2', landing: { mode: 'mirror' } },
+    ],
+  });
+  let copiedSoFar = 0;
+  let shouldCancel = false;
+  const cReports = await runFlow(cancelFlow, {
+    verify: false,
+    isCancelled: () => shouldCancel,
+    onProgress: (p) => {
+      if (p.phase === 'copy' && p.index >= 1) {
+        copiedSoFar = p.index;
+        shouldCancel = true;
+      }
+    },
+  });
+  assert.strictEqual(cReports.length, 1, `取消后应跳过后续边，实际跑了 ${cReports.length} 条边`);
+  assert.strictEqual(cReports[0].cancelled, true, '第一条边应标记为 cancelled');
+  assert.ok(cReports[0].ok.length < 4 && copiedSoFar >= 1, `应只拷部分文件就停，实际拷了 ${cReports[0].ok.length}`);
+  assert.strictEqual(fs.existsSync(cEnd), false, '下游边不应被执行');
+  pass += 1;
+  console.log(`✓ 流转取消生效  拷 ${cReports[0].ok.length}/4 即停并跳过后续边`);
+
+  // 20. 多跳目录嵌套拦截（A → B → C 且 C 在 A 里面）
+  const hopFlow = normalizeFlow({
+    nodes: [
+      { id: 'h1', type: 'folder', name: 'A', path: path.join(tmp, 'hopA'), parentId: null },
+      { id: 'h2', type: 'folder', name: 'B', path: path.join(tmp, 'hopB'), parentId: 'h1' },
+      { id: 'h3', type: 'folder', name: 'C', path: path.join(tmp, 'hopA', 'nestedC'), parentId: 'h2' },
+    ],
+  });
+  let hopErr = null;
+  try { await runFlow(hopFlow, { verify: false }); } catch (e) { hopErr = e; }
+  assert.ok(hopErr && hopErr.code === 'PATH_CONFLICT', `多跳目录嵌套应报 PATH_CONFLICT，实际：${hopErr && hopErr.code}`);
+  pass += 1;
+  console.log('✓ 多跳目录嵌套提前拦截');
+
+  // 21. copyOne 失败应自动清理残留 .part 文件；不校验时也应正常拷贝
+  const partDst = path.join(tmp, 'part-check', 'missing.NEF');
+  let copyErr = null;
+  try {
+    await copyOne({ src: path.join(tmp, 'does-not-exist.NEF'), dst: partDst, verify: true });
+  } catch (e) { copyErr = e; }
+  assert.ok(copyErr, '源文件不存在应报错');
+  assert.strictEqual(fs.existsSync(`${partDst}.part`), false, '拷贝失败后不应残留 .part 文件');
+  const fastDst = path.join(tmp, 'part-check', 'fast.NEF');
+  await copyOne({ src: path.join(srcDir, 'A.NEF'), dst: fastDst, verify: false });
+  assert.strictEqual(fs.statSync(fastDst).size, 4096, '关闭校验时应正常完成拷贝');
+  pass += 1;
+  console.log('✓ 拷贝异常清理 .part + 关闭校验直拷');
+
+  // 22. Windows 卷序列号解析（cmd /d /c vol）
+  if (process.platform === 'win32') {
+    const ser = await volumeSerial('C:');
+    assert.ok(/^[0-9A-F]{4}-[0-9A-F]{4}$/.test(ser), `C: 卷序列号应符合 XXXX-XXXX，实际：${ser}`);
+    pass += 1;
+    console.log(`✓ Windows 卷序列号  C: → ${ser}`);
+  }
+
+  // 23. 渲染层核心逻辑：拉线防环方向 / 多起点编辑不串根 / 删除可撤销
+  await testRendererLogic();
+  pass += 1;
+  console.log('✓ 渲染层逻辑  拉线防环方向 / 多起点编辑保留根 / 删除与撤销');
+
   fake.server.close();
   if (fake.server.closeAllConnections) fake.server.closeAllConnections();
 
   fs.rmSync(tmp, { recursive: true, force: true });
   console.log(`\n全部 ${pass} 项通过`);
 }
+/**
+ * 在极简 DOM 桩的 vm 沙箱里跑真实渲染层脚本，
+ * 守住最容易回归的三条交互边界：拉线成环方向、多起点编辑、节点删除撤销。
+ */
+async function testRendererLogic() {
+  const dir = path.join(__dirname, '..', 'src', 'renderer');
+  const makeEl = (id, tag = 'div') => ({
+    id,
+    tagName: tag.toUpperCase(),
+    value: '',
+    textContent: '',
+    innerHTML: '',
+    hidden: false,
+    disabled: false,
+    checked: false,
+    type: 'text',
+    className: '',
+    children: [],
+    classList: { toggle() {}, add() {}, remove() {} },
+    appendChild(c) { this.children.push(c); return c; },
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    focus() {},
+  });
+  const els = new Map();
+  const getEl = (id) => {
+    if (!els.has(id)) els.set(id, makeEl(id, id.startsWith('sel') ? 'select' : 'div'));
+    return els.get(id);
+  };
+  const ctx = {
+    assert,
+    window: {
+      addEventListener: () => {},
+      api: {
+        saveFlow: async (f) => JSON.parse(JSON.stringify(f)),
+        checkPath: async () => ({ conflict: null }),
+        canMove: async () => ({ blocker: null }),
+        previewLanding: async () => ({ dest: '2026/2026-11-29/DSC_0001.NEF' }),
+        listDrives: async () => [],
+        getPending: async () => ({}),
+      },
+    },
+    document: {
+      getElementById: getEl,
+      createElement: (tag) => makeEl('', tag),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      body: { classList: { remove() {}, add() {} } },
+    },
+    console, setTimeout, clearTimeout, Math, Date, Object, Array, Set, Map, Number, String, JSON,
+  };
+  vm.createContext(ctx);
+  for (const f of ['state.js', 'interact.js', 'data.js', 'dialogs.js']) {
+    vm.runInContext(fs.readFileSync(path.join(dir, f), 'utf8'), ctx, { filename: f });
+  }
+  await vm.runInContext(`(async () => {
+    render = () => {};
+    refresh = async () => {};
+
+    state.flow = {
+      nodes: [
+        { id: 'A', type: 'folder', name: 'A', path: 'D:\\\\A', parentId: null, action: 'copy', landing: { mode: 'date', template: '' }, filter: { mode: 'all', ext: '' } },
+        { id: 'B', type: 'folder', name: 'B', path: 'D:\\\\B', parentId: 'A', action: 'copy', landing: { mode: 'mirror', template: '' }, filter: { mode: 'all', ext: '' } },
+        { id: 'C', type: 'folder', name: 'C', path: 'D:\\\\C', parentId: 'B', action: 'copy', landing: { mode: 'mirror', template: '' }, filter: { mode: 'all', ext: '' } },
+        { id: 'I', type: 'immich', name: 'I', parentId: 'B', immich: { server: '', apiKey: '', insecure: false }, filter: { mode: 'all', ext: '' } },
+        { id: 'R2', type: 'folder', name: 'R2', path: 'D:\\\\R2', parentId: null, action: 'copy', landing: { mode: 'date', template: '' }, filter: { mode: 'all', ext: '' } },
+      ],
+    };
+    const [A, B, C, I, R2] = state.flow.nodes;
+
+    // 1. 拉线防环方向：out 是 target.parentId = from.id，in 是 from.parentId = target.id
+    assert.strictEqual(canConnect(C, 'out', A), false, 'C.out -> A 会成环，必须拦住');
+    assert.strictEqual(canConnect(B, 'out', A), false, 'B.out -> A 会成环，必须拦住');
+    assert.strictEqual(canConnect(A, 'out', C), true, 'A.out -> C 跳过 B 重挂合法，应放行');
+    assert.strictEqual(canConnect(I, 'out', R2), false, 'Immich 不能通过 out 当上游');
+    assert.strictEqual(canConnect(A, 'in', C), false, 'A.in -> C 会成环，必须拦住');
+    assert.strictEqual(canConnect(C, 'in', A), true, 'C.in -> A 合法，应放行');
+    assert.strictEqual(canConnect(R2, 'in', I), false, 'Immich 不能通过 in 当上游');
+
+    // 2. 多起点场景下编辑起点卡片，必须保持 parentId === null
+    openNodeDialog('A');
+    assert.strictEqual($('selParent').value, '', '存在其它起点 R2 时，起点 A 的上游仍应为无');
+    $('inpName').value = 'A-重命名';
+    await saveNode();
+    assert.strictEqual(nodeById('A').parentId, null, '保存起点 A 后不应被静默挂到 R2 下');
+    assert.strictEqual(nodeById('A').name, 'A-重命名');
+
+    // 3. 删除中间节点后可撤销并恢复原父子关系
+    await removeNode('B');
+    assert.strictEqual(nodeById('B'), null, 'B 应被删除');
+    assert.strictEqual(nodeById('C').parentId, 'A', '删除 B 后 C 应暂挂到 A');
+    assert.strictEqual($('btnUndoDel').hidden, false, '应显示撤销按钮');
+    await undoDelete();
+    assert.ok(nodeById('B'), '撤销后 B 应恢复');
+    assert.strictEqual(nodeById('B').parentId, 'A', 'B 上游应恢复为 A');
+    assert.strictEqual(nodeById('C').parentId, 'B', 'C 上游应恢复为 B');
+  })()`, ctx);
+}
+
 /**
  * 一个够用的假 Immich：只实现上传链路会碰到的四个端点。
  * 用来验证 multipart 拼得对不对、查重真的省掉了网络请求。
@@ -513,6 +734,7 @@ async function startFakeImmich() {
       if (url === '/api/users/me') return send(res, { name: 'tester', email: 't@example.com', isAdmin: true });
 
       if (url === '/api/assets/bulk-upload-check') {
+        if (req.headers['x-api-key'] === 'BAD_KEY') return send(res, { message: 'Invalid API key' }, 401);
         state.bulkCalls += 1;
         let payload = { assets: [] };
         try {

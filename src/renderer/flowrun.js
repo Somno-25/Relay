@@ -15,7 +15,9 @@ async function run() {
   if (state.running) return;
   const leaves = state.flow.nodes.filter((n) => n.parentId && childrenOf(n.id).length === 0);
   for (const leaf of leaves) {
-    if (!state.running) await runBranch(leaf.id);
+    if (state.running) break;
+    const out = await runBranch(leaf.id);
+    if (out && out.cancelled) break;
   }
 }
 
@@ -82,12 +84,13 @@ function renderRun(p) {
 }
 
 async function runBranch(leafId) {
-  if (state.running) return;
+  if (state.running) return { skipped: true };
   const leaf = nodeById(leafId);
-  if (!leaf) return;
+  if (!leaf) return { skipped: true };
 
   state.running = true;
   runStats = null;
+  $('barFill').className = 'fill';
   showRun(true);
   setBar(0);
 
@@ -97,7 +100,7 @@ async function runBranch(leafId) {
     if (res.error) {
       showRun(false);
       setStatus(res.error, 'bad');
-      return;
+      return { error: res.error };
     }
 
     const { okCount, failCount, bytes, uploadedCount, duplicatedCount, copiedCount } = res;
@@ -109,17 +112,13 @@ async function runBranch(leafId) {
       if (copiedCount) parts.push(`已流转 ${copiedCount} 个（${fmtBytes(bytes)}）`);
       if (uploadedCount) parts.push(`已上传 ${uploadedCount} 个`);
       setStatus(`${head}已停止${parts.length ? '，' + parts.join('，') : '，没有新流转'}`, '');
-      return;
+      return { cancelled: true };
     }
     if (failCount) {
       showRun(false);
-      setBar(1);
-      $('barFill').classList.add('bad');
       setStatus(`${head}完成，${failCount} 个失败（校验没过、落点重名或上传被拒）`, 'bad');
     } else if (okCount) {
       showRun(false);
-      setBar(1);
-      $('barFill').classList.add('ok');
       const parts = [];
       if (copiedCount) parts.push(`流转 ${copiedCount} 个文件（${fmtBytes(bytes)}）`);
       if (uploadedCount) parts.push(`上传 ${uploadedCount} 个到图库`);
@@ -128,14 +127,15 @@ async function runBranch(leafId) {
     } else if (duplicatedCount) {
       showRun(false);
       setStatus(`${head}图库已经全部有了，跳过 ${duplicatedCount} 个`, '');
-      showRun(false);
     } else {
-      setStatus(`${head}没有需要流转的新素材`, '');
       showRun(false);
+      setStatus(`${head}没有需要流转的新素材`, '');
     }
+    return { cancelled: false };
   } catch (err) {
     setStatus(`出错：${err.message}`, 'bad');
     showRun(false);
+    return { error: err.message };
   } finally {
     state.running = false;
     await refresh();

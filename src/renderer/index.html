@@ -93,7 +93,10 @@
       </div>
       <div class="bar" id="barWrap"><div class="fill" id="barFill"></div></div>
     </div>
-    <div class="statusline" id="statusLine"><span id="statusText"></span></div>
+    <div class="statusline" id="statusLine">
+      <span id="statusText"></span>
+      <button type="button" class="status-undo" id="btnUndoDel" hidden>撤销</button>
+    </div>
   </footer>
 
   <!-- 末端节点的执行菜单：一次、定时、跟随 -->
@@ -191,13 +194,15 @@
     <div class="dlg add-dlg">
       <h3 id="addTitle">接一个节点</h3>
       <div class="add-options">
-        <button type="button" class="add-opt" id="addCard">
-          <span class="add-ic card"></span>
-          <span class="add-txt">
-            <b>存储卡</b>
-            <em id="addCardHint">从插着的卡开始</em>
-          </span>
-        </button>
+        <div id="addCardWrap">
+          <button type="button" class="add-opt" id="addCard">
+            <span class="add-ic card"></span>
+            <span class="add-txt">
+              <b>存储卡</b>
+              <em id="addCardHint">从插着的卡开始</em>
+            </span>
+          </button>
+        </div>
         <button type="button" class="add-opt" id="addFolder">
           <span class="add-ic folder"></span>
           <span class="add-txt">
@@ -235,6 +240,7 @@
           <input id="inpPath" type="text" spellcheck="false" placeholder="还没选" />
           <button type="button" class="ghost" id="btnPick">选择</button>
         </div>
+        <p class="field-hint bad-text" id="pathHint" hidden></p>
       </label>
 
       <div id="immichField" hidden>
@@ -245,10 +251,15 @@
         <label class="field">
           <span>API Key</span>
           <div class="row">
-            <input id="inpKey" type="text" spellcheck="false" placeholder="在 Immich 的 账户设置 → API 密钥 里创建" />
+            <input id="inpKey" type="password" spellcheck="false" autocomplete="off" placeholder="在 Immich 的 账户设置 → API 密钥 里创建" />
+            <button type="button" class="ghost" id="btnKeyToggle">显示</button>
             <button type="button" class="ghost" id="btnTest">测试</button>
           </div>
           <p class="field-hint" id="testHint"></p>
+        </label>
+        <label class="inline-check">
+          <input type="checkbox" id="chkInsecure" />
+          <span>允许自签证书（局域网 HTTPS 常见）</span>
         </label>
       </div>
 

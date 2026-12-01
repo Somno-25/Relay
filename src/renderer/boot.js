@@ -63,7 +63,14 @@ async function init() {
     syncMoveAvailability();
   };
   $('inpExt').oninput = syncMoveAvailability;
-  $('selParent').onchange = syncMoveAvailability;
+  $('selParent').onchange = () => {
+    syncParentHint();
+    syncMoveAvailability();
+  };
+  $('inpPath').oninput = () => {
+    $('pathHint').textContent = '';
+    $('pathHint').hidden = true;
+  };
 
   state.flow = await window.api.getFlow();
 
@@ -121,8 +128,10 @@ async function init() {
   $('runStop').onclick = () => {
     window.api.cancelFlow();
     $('runStop').disabled = true;
-    setStatus('正在停止：等当前这个文件写完…', '');
+    // 流转期间 #statusLine 是隐藏的，直接在按钮上反馈「正在停止…」才看得见
+    $('runStop').textContent = '正在停止…';
   };
+  $('btnUndoDel').onclick = undoDelete;
 
   window.api.onDrivesChanged(() => refresh());
 
@@ -131,8 +140,16 @@ async function init() {
     const p = await window.api.pickFolder();
     if (p) {
       $('inpPath').value = p;
+      $('pathHint').textContent = '';
+      $('pathHint').hidden = true;
       if (!$('inpName').value.trim()) $('inpName').value = baseName(p);
     }
+  };
+  $('btnKeyToggle').onclick = () => {
+    const inp = $('inpKey');
+    const show = inp.type === 'password';
+    inp.type = show ? 'text' : 'password';
+    $('btnKeyToggle').textContent = show ? '隐藏' : '显示';
   };
   $('btnSave').onclick = saveNode;
   $('btnCancel').onclick = () => $('nodeDlg').close();
@@ -142,12 +159,15 @@ async function init() {
     await removeNode(id);
   };
 
-  /* 接新节点：先选类型 */
-  $('addCard').onclick = async () => {
+  /* 接新节点：先选类型（支持同时插着多张存储卡） */
+  $('addCardWrap').addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-card-index]');
+    if (!btn || btn.disabled) return;
     const id = state.addingTo;
+    const idx = Number(btn.dataset.cardIndex) || 0;
     $('addDlg').close();
-    await addCardChild(id);
-  };
+    await addCardChild(id, idx);
+  });
   $('addFolder').onclick = async () => {
     const id = state.addingTo;
     $('addDlg').close();
@@ -163,6 +183,7 @@ async function init() {
   $('btnTest').onclick = async () => {
     const server = $('inpServer').value.trim();
     const apiKey = $('inpKey').value.trim();
+    const insecure = !!$('chkInsecure').checked;
     const hint = $('testHint');
     if (!server && !apiKey) {
       hint.textContent = '先填服务器地址和 API Key';
@@ -173,7 +194,7 @@ async function init() {
     hint.className = 'field-hint';
     $('btnTest').disabled = true;
     try {
-      const r = await window.api.testImmich({ server, apiKey });
+      const r = await window.api.testImmich({ server, apiKey, insecure });
       if (r && r.ok) {
         const bits = ['连接成功'];
         if (r.version) bits.push(`Immich ${r.version}`);

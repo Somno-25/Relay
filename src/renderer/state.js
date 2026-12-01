@@ -5,7 +5,6 @@
  * （从旧的单文件 app.js 按职责拆出，逻辑未改动）
  */
 'use strict';
-'use strict';
 
 const $ = (id) => document.getElementById(id);
 
@@ -104,20 +103,32 @@ function setStatus(text, kind) {
   const el = $('statusText');
   el.textContent = text;
   el.className = kind || '';
+  const undo = $('btnUndoDel');
+  if (undo) undo.hidden = true;
   syncDock();
 }
 
 let flashTimer = 0;
 
 /** 设目录前的最后一道闸：和其它节点的目录嵌套 = 素材来源和落点滚雪球 */
-async function assertPathOK(p, excludeId) {
-  const res = await window.api.checkPath({ path: p, excludeId });
+async function assertPathOK(p, excludeId, hintEl) {
+  const res = await window.api.checkPath({ path: p, excludeId, flow: state.flow });
   if (res && res.conflict) {
     const what = res.conflict === 'same' ? '同一个文件夹'
       : res.conflict === 'inside' ? '在其它节点的文件夹里面'
       : '包含了其它节点的文件夹';
-    setStatus(`目录和「${res.withNode}」嵌套（${what}）——会把拷进去的文件当成新素材，一轮一轮翻倍，换一个目录`, 'bad');
+    const msg = `目录和「${res.withNode}」嵌套（${what}）——会把拷进去的文件当成新素材，一轮一轮翻倍，换一个目录`;
+    if (hintEl) {
+      hintEl.textContent = msg;
+      hintEl.hidden = false;
+    } else {
+      setStatus(msg, 'bad');
+    }
     return false;
+  }
+  if (hintEl) {
+    hintEl.textContent = '';
+    hintEl.hidden = true;
   }
   return true;
 }
@@ -142,7 +153,10 @@ function syncDock() {
 function showRun(on) {
   $('runBox').hidden = !on;
   $('statusLine').hidden = on;
-  if (on) $('runStop').disabled = false;
+  if (on) {
+    $('runStop').disabled = false;
+    $('runStop').textContent = '停止';
+  }
   syncDock();
 }
 
@@ -152,16 +166,6 @@ function fmtDuration(sec) {
   const m = Math.floor(s / 60);
   if (m < 60) return `${m} 分 ${s % 60} 秒`;
   return `${Math.floor(m / 60)} 时 ${m % 60} 分`;
-}
-
-function showBar(on) {
-  $('barWrap').hidden = !on;
-  if (!on) {
-    $('barFill').style.width = '0%';
-    $('barFill').className = 'fill';
-    $('statusPct').textContent = '';
-  }
-  syncDock();
 }
 
 function setBar(ratio) {

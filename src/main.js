@@ -239,6 +239,7 @@ function autoTargets(flow) {
 async function autoRun(flow, node, opts = {}) {
   if (busy) return;
   busy = true;
+  cancelFlag = false;
   try {
     if (opts.onlyIfPending) {
       const chain = chainIds(flow.nodes, node.id);
@@ -253,6 +254,7 @@ async function autoRun(flow, node, opts = {}) {
     const reports = await runFlow(flow, {
       verify: cfg.verify,
       onlyTo: node.id,
+      isCancelled: () => cancelFlag,
       onProgress: (p) => {
         if (win && !win.isDestroyed()) win.webContents.send('flow:progress', p);
       },
@@ -372,9 +374,9 @@ function registerIpc() {
   /* ---------- Immich ---------- */
 
   // 弹窗里点「测试」时直接验，不落盘——免得用户填错就存进去了
-  ipcMain.handle('immich:test', async (_e, { server, apiKey }) => {
+  ipcMain.handle('immich:test', async (_e, { server, apiKey, insecure }) => {
     try {
-      return await immich.ping({ server, apiKey });
+      return await immich.ping({ server, apiKey, insecure: !!insecure });
     } catch (err) {
       return { ok: false, error: err.message };
     }
@@ -393,7 +395,8 @@ function registerIpc() {
   // 设置目录前先查一圈：和别的节点（尤其上下游）嵌套会滚雪球
   ipcMain.handle('path:check', (_e, payload) => {
     try {
-      const f = normalizeFlow(store.getFlow());
+      // 优先用界面传入的实时流程，避免和刚拖动/新建还没落盘的节点口径不一致
+      const f = normalizeFlow((payload && payload.flow) || store.getFlow());
       const exclude = payload && payload.excludeId;
       for (const n of f.nodes) {
         if (n.id === exclude || n.type === 'immich') continue;
@@ -487,6 +490,10 @@ if (!gotLock) {
   app.whenReady().then(() => {
     bootLog(`--- start (cwd=${process.cwd()}) ---`);
     store = createStore(dataDir, { log: bootLog });
+    // 预读一次三个持久化文件：createStore 是惰性的，不先读的话 store.corrupted 在这里是空的
+    store.getConfig();
+    store.getFlow();
+    store.getHistory();
     ledger = createLedger(path.join(dataDir, 'immich-ledger.json'));
     setLedger(ledger);
     registerIpc();

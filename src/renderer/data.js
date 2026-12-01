@@ -68,18 +68,32 @@ async function refresh() {
 
 /* ---------- 节点操作 ---------- */
 
-/** 「存储卡」那一项的状态：有卡就列出盘符，没卡就置灰说清楚 */
+/** 「存储卡」选项：有几张卡就列几张（双卡槽机身常同时插两张），没卡就置灰说明 */
 function updateCardOption() {
   const drives = state.drives || [];
-  const cardBtn = $('addCard');
-  const hint = $('addCardHint');
-  if (drives.length) {
-    cardBtn.disabled = false;
-    hint.textContent = `当前 ${drives.map((d) => d.drive).join(' / ')}`;
-  } else {
-    cardBtn.disabled = true;
-    hint.textContent = '没有检测到卡';
+  const wrap = $('addCardWrap');
+  if (!wrap) return;
+  if (!drives.length) {
+    wrap.innerHTML = `<button type="button" class="add-opt" id="addCard" disabled>
+      <span class="add-ic card"></span>
+      <span class="add-txt">
+        <b>存储卡</b>
+        <em id="addCardHint">没有检测到卡</em>
+      </span>
+    </button>`;
+    return;
   }
+  wrap.innerHTML = drives.map((d, i) => {
+    const title = drives.length > 1 ? `存储卡 ${escapeHtml(d.drive)}` : '存储卡';
+    const sub = d.serial ? `当前 ${escapeHtml(d.drive)} · 序列号 ${escapeHtml(d.serial)}` : `当前 ${escapeHtml(d.drive)}`;
+    return `<button type="button" class="add-opt" data-card-index="${i}">
+      <span class="add-ic card"></span>
+      <span class="add-txt">
+        <b>${title}</b>
+        <em>${sub}</em>
+      </span>
+    </button>`;
+  }).join('');
 }
 
 /** 接新节点先问接什么：文件夹还是图库。两者参数完全不同，不能都走选目录 */
@@ -113,13 +127,13 @@ async function afterAdd(autoRun) {
   if (waiting > 0) await run();
 }
 
-async function addCardChild(parentId) {
+async function addCardChild(parentId, driveIndex = 0) {
   const drives = state.drives || [];
   if (!drives.length) {
     setStatus('没有检测到存储卡', 'bad');
     return;
   }
-  const card = drives[0];
+  const card = drives[driveIndex] || drives[0];
   if (!(await assertPathOK(card.path, null))) return;
   const pos = placeNew(parentId, state.addingAt);
   state.addingAt = null;
@@ -138,7 +152,7 @@ async function addCardChild(parentId) {
     filter: { mode: 'all', ext: '' },
   });
 
-  await afterAdd(true);
+  await afterAdd(false);
   revealNode(id);
 }
 
@@ -152,24 +166,25 @@ async function addFolderChild(parentId) {
   state.addingAt = null;
 
   const id = uid();
+  const name = baseName(folder);
   state.flow.nodes.push({
     id,
     type: 'folder',
-    name: baseName(folder),
+    name,
     path: folder,
     parentId: parentId || null,
     x: pos.x,
     y: pos.y,
     action: 'copy',
-    // 卡后面当然按日期；链上其他位置沿用上游结构，不擅自改人目录
     // 从起点接出来的第一层默认按拍摄日期分组，再往后沿用上游结构
     landing: { mode: !parent || !parent.parentId ? 'date' : 'mirror', template: '' },
     filter: { mode: 'all', ext: '' },
   });
 
-  // 落点已经明确，可以立刻把上游的东西流进去
-  await afterAdd(true);
+  // 不再一添加就全图自动拷贝：用户常要先改「收哪些」（照片/视频）和落点，避免把几十 GB 误拷进错目录
+  await afterAdd(false);
   revealNode(id);
+  flash(`已添加「${name}」：点卡片可改筛选和落点，点末端 ▶ 开始流转`, '');
 }
 
 function addImmichChild(parentId) {
@@ -188,7 +203,7 @@ function addImmichChild(parentId) {
     y: pos.y,
     action: 'copy',
     filter: { mode: 'all', ext: '' },
-    immich: known ? { ...known.immich } : { server: '', apiKey: '' },
+    immich: known ? { ...known.immich } : { server: '', apiKey: '', insecure: false },
   };
   state.flow.nodes.push(node);
   saveFlow().then(() => {
@@ -199,14 +214,54 @@ function addImmichChild(parentId) {
   setTimeout(() => openNodeDialog(id), 60);
 }
 
+let lastDeleted = null;
+let undoTimer = 0;
+
 async function removeNode(id) {
   const node = nodeById(id);
   if (!node) return;
 
+  const kids = childrenOf(id);
+  lastDeleted = {
+    node: JSON.parse(JSON.stringify(node)),
+    childIds: kids.map((c) => c.id),
+  };
+
   // 删掉中间节点不能连带把下游一起毁掉：下游改挂到它上游
-  for (const child of childrenOf(id)) child.parentId = node.parentId || null;
+  for (const child of kids) child.parentId = node.parentId || null;
   state.flow.nodes = state.flow.nodes.filter((n) => n.id !== id);
 
   await saveFlow();
   await refresh();
+
+  const msg = `已删除「${node.name}」`;
+  setStatus(msg, '');
+  const undoBtn = $('btnUndoDel');
+  if (undoBtn) undoBtn.hidden = false;
+  clearTimeout(undoTimer);
+  undoTimer = setTimeout(() => {
+    lastDeleted = null;
+    if ($('statusText').textContent === msg) setStatus('', '');
+  }, 6000);
+}
+
+async function undoDelete() {
+  if (!lastDeleted) return;
+  const snap = lastDeleted;
+  lastDeleted = null;
+  clearTimeout(undoTimer);
+
+  // 如果原父节点已被删，退回起点，避免产生悬空引用
+  const parentExists = snap.node.parentId && !!nodeById(snap.node.parentId);
+  if (!parentExists) snap.node.parentId = null;
+
+  state.flow.nodes.push(snap.node);
+  for (const cid of snap.childIds) {
+    const child = nodeById(cid);
+    if (child) child.parentId = snap.node.id;
+  }
+
+  await saveFlow();
+  await refresh();
+  flash(`已恢复「${snap.node.name}」`, 'ok');
 }

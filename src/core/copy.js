@@ -35,27 +35,33 @@ async function copyOne({ src, dst, verify, onBytes, mtime }) {
   await fsp.mkdir(path.dirname(dst), { recursive: true });
 
   const part = `${dst}.part`;
-  const srcHash = crypto.createHash('sha256');
+  const srcHash = verify ? crypto.createHash('sha256') : null;
   const rs = fs.createReadStream(src, { highWaterMark: 4 * 1024 * 1024 });
   const ws = fs.createWriteStream(part);
 
   rs.on('data', (chunk) => {
-    srcHash.update(chunk);
+    if (srcHash) srcHash.update(chunk);
     if (onBytes) onBytes(chunk.length);
   });
 
-  await pipeline(rs, ws);
+  try {
+    await pipeline(rs, ws);
 
-  if (verify) {
-    const expected = srcHash.digest('hex');
-    const actual = await hashFile(part);
-    if (expected !== actual) {
-      await fsp.unlink(part).catch(() => {});
-      throw new Error('校验失败：写入内容与源文件不一致');
+    if (verify) {
+      const expected = srcHash.digest('hex');
+      const actual = await hashFile(part);
+      if (expected !== actual) {
+        throw new Error('校验失败：写入内容与源文件不一致');
+      }
     }
+
+    await fsp.rename(part, dst);
+  } catch (err) {
+    // 任意阶段中断（拔卡、磁盘满、校验失败）都清掉半截 .part，不留垃圾文件
+    await fsp.unlink(part).catch(() => {});
+    throw err;
   }
 
-  await fsp.rename(part, dst);
   // 修改时间沿用源文件的。原来这里写的是 new Date()，和文件头的注释说的正相反：
   // 拷完的 NEF 在资源管理器里全变成「今天」，按修改时间排序就乱了
   const when = mtime instanceof Date && !isNaN(mtime) ? mtime : new Date();

@@ -147,9 +147,10 @@ function applyTemplate(tpl, file) {
     rel: relRaw,
   };
 
-  const filled = String(tpl || '{name}').replace(/\{(\w+)\}/g, (whole, key) => (
-    Object.prototype.hasOwnProperty.call(map, key) ? map[key] : whole
-  ));
+  const filled = String(tpl || '{name}').replace(/\{(\w+)\}/g, (whole, key) => {
+    const k = key.toLowerCase();
+    return Object.prototype.hasOwnProperty.call(map, k) ? map[k] : whole;
+  });
 
   // 占位符可能解析成空串（比如 {dir}），空段直接丢掉，免得留下多余的分隔符
   const parts = filled
